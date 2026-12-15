@@ -124,6 +124,36 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 }
 .toast.show { opacity: 1; }
 
+.image-editor {
+  position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center;
+  gap: 12px; padding: max(10px, env(safe-area-inset-top)) 12px max(10px, env(safe-area-inset-bottom));
+  background: #111318; color: #fff;
+}
+.image-editor-header {
+  width: min(900px, 100%); display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.image-editor-header strong { font-size: 1rem; }
+.image-editor-tools {
+  width: min(900px, 100%); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 7px;
+}
+.image-editor button { color: #fff; background: #30343b; border-color: #50545c; padding: 7px 10px; }
+.image-editor button.primary { background: var(--accent); border-color: var(--accent); }
+.image-editor button:disabled { opacity: .45; cursor: default; }
+.image-editor .editor-tool[aria-pressed="true"] { background: #4b5563; border-color: #fff; }
+.editor-color-label, .editor-size-label { font-size: .8rem; }
+.image-editor .editor-color { width: 36px; height: 34px; padding: 2px; border: 1px solid #50545c; }
+.image-editor .editor-size { width: 90px; padding: 0; accent-color: var(--accent); }
+.image-editor .editor-text { width: min(420px, 100%); }
+.editor-canvas-wrap {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  flex: 1; min-height: 0; width: min(900px, 100%);
+}
+#editorCanvas { display: block; max-width: 100%; max-height: 100%; object-fit: contain; touch-action: none; }
+.editor-crop-selection {
+  position: absolute; z-index: 1; border: 2px dashed #fff; background: rgb(255 255 255 / 12%); pointer-events: none;
+}
+.image-editor-hint { margin: 0; color: #c4c7ce; font-size: .82rem; text-align: center; }
+
 .image-viewer {
   position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center;
   overflow: auto; padding: 48px 16px 16px; background: rgb(0 0 0 / 92%);
@@ -137,3 +167,11 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 .image-viewer-close { right: 12px; }
 .image-viewer-zoom { right: 86px; }
 body.viewer-open { overflow: hidden; }
+body.editor-open { overflow: hidden; }
+
+@media (max-width: 480px) {
+  .image-editor { gap: 9px; padding-left: 8px; padding-right: 8px; }
+  .image-editor-tools { gap: 5px; }
+  .image-editor button { padding: 7px 8px; font-size: .82rem; }
+  .image-editor .editor-size { width: 68px; }
+}

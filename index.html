@@ -24,7 +24,7 @@
       <button type="submit">Masuk</button>
     </form>
 
-    <p class="hint">Pesan dienkripsi di browser (AES-GCM) dengan kode room sebagai kuncinya. Makin acak kodenya, makin aman. Pesan tersimpan sementara di server relay (±12 jam). Pesan teks sendiri bisa diedit selama 15 menit. Teks panjang otomatis dipecah menjadi beberapa potongan. Gambar dikompres menjadi WebP (sisi terpanjang maks 640 px, ukuran maks 40 KB) dan dikirim sebagai potongan; ketuk gambar untuk melihat lebih besar.</p>
+    <p class="hint">Pesan dienkripsi di browser (AES-GCM) dengan kode room sebagai kuncinya. Makin acak kodenya, makin aman. Pesan tersimpan sementara di server relay (±12 jam). Pesan teks sendiri bisa diedit selama 15 menit. Teks panjang otomatis dipecah menjadi beberapa potongan. Sebelum dikirim, gambar bisa dicoret, diberi teks, diputar, atau dipotong. Gambar dikompres menjadi WebP (sisi terpanjang maks 640 px, ukuran maks 40 KB) dan dikirim sebagai potongan; ketuk gambar untuk melihat lebih besar.</p>
   </main>
 
   <!-- Halaman room -->
@@ -53,6 +53,31 @@
   </main>
 
   <div id="toast" class="toast"></div>
+  <div id="imageEditor" class="image-editor hidden" role="dialog" aria-modal="true" aria-label="Edit gambar">
+    <header class="image-editor-header">
+      <button id="cancelImageEdit" type="button">Batal</button>
+      <strong>Edit gambar</strong>
+      <button id="sendEditedImage" class="primary" type="button">Kirim</button>
+    </header>
+    <div class="image-editor-tools">
+      <button class="editor-tool" data-tool="pen" type="button" aria-pressed="true">Coret</button>
+      <button class="editor-tool" data-tool="text" type="button" aria-pressed="false">Teks</button>
+      <button class="editor-tool" data-tool="crop" type="button" aria-pressed="false">Potong</button>
+      <label class="editor-color-label" for="editorColor">Warna</label>
+      <input id="editorColor" class="editor-color" type="color" value="#ff3b30" aria-label="Warna coretan atau teks">
+      <label class="editor-size-label" for="editorSize">Ukuran</label>
+      <input id="editorSize" class="editor-size" type="range" min="2" max="36" value="8" aria-label="Ukuran coretan atau teks">
+      <button id="undoImageEdit" type="button" disabled>Urungkan</button>
+      <button id="rotateImageEdit" type="button">Putar</button>
+      <button id="applyImageCrop" type="button" class="hidden">Terapkan potong</button>
+    </div>
+    <input id="editorText" class="editor-text hidden" type="text" maxlength="120" placeholder="Ketik teks, lalu ketuk gambar">
+    <div id="editorCanvasWrap" class="editor-canvas-wrap">
+      <canvas id="editorCanvas" aria-label="Gambar untuk diedit"></canvas>
+      <div id="editorCropSelection" class="editor-crop-selection hidden"></div>
+    </div>
+    <p class="image-editor-hint">Pilih alat, lalu coret atau ketuk gambar untuk menambahkan teks. Untuk memotong, tarik area pada gambar.</p>
+  </div>
   <div id="imageViewer" class="image-viewer hidden" role="dialog" aria-modal="true" aria-label="Pratinjau gambar">
     <button id="closeImageViewer" class="image-viewer-close" type="button" aria-label="Tutup gambar">Tutup</button>
     <button id="zoomImage" class="image-viewer-zoom" type="button">Perbesar</button>

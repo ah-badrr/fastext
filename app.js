@@ -3,6 +3,8 @@
   const MAX_IMAGE_PARTS = 32;
   const MAX_MESSAGE_PARTS = 10000;
   const MAX_SOURCE_IMAGE_BYTES = 20 * 1024 * 1024;
+  const MAX_EDITOR_DIMENSION = 1200;
+  const MAX_EDITOR_HISTORY = 6;
   const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
   const OUTPUT_IMAGE_TYPE = 'image/webp';
   const MAX_IMAGE_DIMENSION = 640;
@@ -21,11 +23,16 @@
   const nameInput = $('#nameInput'), codeInput = $('#codeInput');
   const messagesEl = $('#messages'), textInput = $('#textInput');
   const statusDot = $('#statusDot');
+  const imageEditor = $('#imageEditor'), editorCanvas = $('#editorCanvas');
+  const editorContext = editorCanvas.getContext('2d');
+  const editorCanvasWrap = $('#editorCanvasWrap'), editorCropSelection = $('#editorCropSelection');
+  const editorText = $('#editorText'), undoImageEdit = $('#undoImageEdit');
   const imageViewer = $('#imageViewer'), imageViewerImage = $('#imageViewerImage');
   const imageViewerClose = $('#closeImageViewer'), imageViewerZoom = $('#zoomImage');
 
   const enc = new TextEncoder(), dec = new TextDecoder();
   let state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map(), messages: new Map() };
+  let imageEditorState = null;
 
   // ---------- pemotongan pesan panjang ----------
   // Batas ntfy ±4096 byte per request, dan ciphertext AES-GCM tidak bisa
@@ -353,6 +360,7 @@
 
   function leaveRoom(silent) {
     if (state.es) state.es.close();
+    closeImageEditor();
     closeImageViewer();
     cleanupImageUrls();
     state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map(), messages: new Map() };
@@ -568,6 +576,261 @@
     }
   }
 
+  // ---------- editor gambar sebelum kirim ----------
+  function editorPoint(event) {
+    const rect = editorCanvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(editorCanvas.width, (event.clientX - rect.left) * editorCanvas.width / rect.width)),
+      y: Math.max(0, Math.min(editorCanvas.height, (event.clientY - rect.top) * editorCanvas.height / rect.height))
+    };
+  }
+
+  function saveEditorHistory() {
+    const history = imageEditorState.history;
+    history.push({
+      width: editorCanvas.width,
+      height: editorCanvas.height,
+      pixels: editorContext.getImageData(0, 0, editorCanvas.width, editorCanvas.height)
+    });
+    if (history.length > MAX_EDITOR_HISTORY) history.shift();
+    undoImageEdit.disabled = history.length <= 1;
+  }
+
+  function updateCropSelection() {
+    const selection = imageEditorState?.selection;
+    if (!selection) {
+      editorCropSelection.classList.add('hidden');
+      $('#applyImageCrop').classList.add('hidden');
+      return;
+    }
+    const rect = editorCanvas.getBoundingClientRect();
+    const wrapRect = editorCanvasWrap.getBoundingClientRect();
+    const scaleX = rect.width / editorCanvas.width;
+    const scaleY = rect.height / editorCanvas.height;
+    editorCropSelection.style.left = `${rect.left - wrapRect.left + Math.min(selection.x1, selection.x2) * scaleX}px`;
+    editorCropSelection.style.top = `${rect.top - wrapRect.top + Math.min(selection.y1, selection.y2) * scaleY}px`;
+    editorCropSelection.style.width = `${Math.abs(selection.x2 - selection.x1) * scaleX}px`;
+    editorCropSelection.style.height = `${Math.abs(selection.y2 - selection.y1) * scaleY}px`;
+    editorCropSelection.classList.remove('hidden');
+    $('#applyImageCrop').classList.toggle(
+      'hidden',
+      Math.abs(selection.x2 - selection.x1) < 10 || Math.abs(selection.y2 - selection.y1) < 10
+    );
+  }
+
+  function selectEditorTool(tool) {
+    if (!imageEditorState) return;
+    imageEditorState.tool = tool;
+    document.querySelectorAll('.editor-tool').forEach((button) => {
+      button.setAttribute('aria-pressed', String(button.dataset.tool === tool));
+    });
+    editorText.classList.toggle('hidden', tool !== 'text');
+    if (tool !== 'crop') {
+      imageEditorState.selection = null;
+      updateCropSelection();
+    }
+    if (tool === 'text') editorText.focus();
+  }
+
+  function addEditorText(point) {
+    const text = editorText.value.trim();
+    if (!text) {
+      toast('Ketik teks dulu');
+      editorText.focus();
+      return;
+    }
+    const size = Math.max(20, Number($('#editorSize').value) * 3);
+    const lineHeight = size * 1.25;
+    const x = Math.min(point.x, Math.max(0, editorCanvas.width - 20));
+    editorContext.font = `700 ${size}px system-ui, sans-serif`;
+    editorContext.textBaseline = 'top';
+    const maxWidth = Math.max(20, editorCanvas.width - x - 12);
+    const lines = [];
+    for (const paragraph of text.split('\n')) {
+      let line = '';
+      for (const word of paragraph.split(/\s+/)) {
+        const next = line ? `${line} ${word}` : word;
+        if (line && editorContext.measureText(next).width > maxWidth) {
+          lines.push(line);
+          line = word;
+        } else {
+          line = next;
+        }
+      }
+      lines.push(line);
+    }
+    const y = Math.max(0, Math.min(point.y, editorCanvas.height - lines.length * lineHeight));
+    editorContext.lineJoin = 'round';
+    editorContext.lineWidth = Math.max(3, size / 7);
+    editorContext.strokeStyle = '#111318';
+    editorContext.fillStyle = $('#editorColor').value;
+    lines.forEach((line, index) => {
+      const lineY = y + index * lineHeight;
+      editorContext.strokeText(line, x, lineY, maxWidth);
+      editorContext.fillText(line, x, lineY, maxWidth);
+    });
+    saveEditorHistory();
+  }
+
+  function applyEditorCrop() {
+    const selection = imageEditorState?.selection;
+    if (!selection) return;
+    const x = Math.max(0, Math.floor(Math.min(selection.x1, selection.x2)));
+    const y = Math.max(0, Math.floor(Math.min(selection.y1, selection.y2)));
+    const width = Math.min(editorCanvas.width - x, Math.ceil(Math.abs(selection.x2 - selection.x1)));
+    const height = Math.min(editorCanvas.height - y, Math.ceil(Math.abs(selection.y2 - selection.y1)));
+    if (width < 10 || height < 10) return;
+
+    const pixels = editorContext.getImageData(x, y, width, height);
+    editorCanvas.width = width;
+    editorCanvas.height = height;
+    editorContext.putImageData(pixels, 0, 0);
+    imageEditorState.selection = null;
+    updateCropSelection();
+    saveEditorHistory();
+  }
+
+  async function openImageEditor(file) {
+    if (!IMAGE_TYPES.has(file.type)) { toast('Format gambar harus JPG, PNG, WebP, atau GIF'); return; }
+    if (file.size < 1 || file.size > MAX_SOURCE_IMAGE_BYTES) { toast('Ukuran file sumber maksimal 20 MB'); return; }
+
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, MAX_EDITOR_DIMENSION / Math.max(bitmap.width, bitmap.height));
+      editorCanvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      editorCanvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      editorContext.drawImage(bitmap, 0, 0, editorCanvas.width, editorCanvas.height);
+      imageEditorState = { tool: 'pen', dragging: false, history: [], selection: null, start: null };
+      saveEditorHistory();
+      selectEditorTool('pen');
+      imageEditor.classList.remove('hidden');
+      document.body.classList.add('editor-open');
+      $('#cancelImageEdit').focus();
+    } catch (error) {
+      closeImageEditor();
+      toast('Gambar tidak bisa dibuka untuk diedit');
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  function closeImageEditor() {
+    imageEditor.classList.add('hidden');
+    document.body.classList.remove('editor-open');
+    editorCanvas.width = 0;
+    editorCanvas.height = 0;
+    editorCropSelection.classList.add('hidden');
+    $('#applyImageCrop').classList.add('hidden');
+    editorText.value = '';
+    imageEditorState = null;
+  }
+
+  async function sendEditedImage() {
+    if (!imageEditorState || sending) return;
+    const button = $('#sendEditedImage');
+    button.disabled = true;
+    try {
+      const blob = await new Promise((resolve) => editorCanvas.toBlob(resolve, OUTPUT_IMAGE_TYPE, 0.92));
+      if (!blob) throw new Error('image_export_failed');
+      closeImageEditor();
+      await sendImage(blob);
+    } catch (error) {
+      toast('Gagal menyiapkan gambar untuk dikirim');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  editorCanvas.addEventListener('pointerdown', (event) => {
+    if (!imageEditorState) return;
+    const point = editorPoint(event);
+    if (imageEditorState.tool === 'text') {
+      addEditorText(point);
+      return;
+    }
+    event.preventDefault();
+    editorCanvas.setPointerCapture(event.pointerId);
+    imageEditorState.dragging = true;
+    imageEditorState.start = point;
+    if (imageEditorState.tool === 'crop') {
+      imageEditorState.selection = { x1: point.x, y1: point.y, x2: point.x, y2: point.y };
+      updateCropSelection();
+      return;
+    }
+    imageEditorState.lastPoint = point;
+    editorContext.beginPath();
+    editorContext.moveTo(point.x, point.y);
+    editorContext.lineCap = 'round';
+    editorContext.lineJoin = 'round';
+    editorContext.strokeStyle = $('#editorColor').value;
+    editorContext.lineWidth = Number($('#editorSize').value);
+    editorContext.lineTo(point.x + 0.1, point.y + 0.1);
+    editorContext.stroke();
+  });
+
+  editorCanvas.addEventListener('pointermove', (event) => {
+    if (!imageEditorState?.dragging) return;
+    const point = editorPoint(event);
+    if (imageEditorState.tool === 'crop') {
+      imageEditorState.selection.x2 = point.x;
+      imageEditorState.selection.y2 = point.y;
+      updateCropSelection();
+      return;
+    }
+    editorContext.beginPath();
+    editorContext.moveTo(imageEditorState.lastPoint.x, imageEditorState.lastPoint.y);
+    editorContext.lineTo(point.x, point.y);
+    editorContext.lineCap = 'round';
+    editorContext.lineJoin = 'round';
+    editorContext.strokeStyle = $('#editorColor').value;
+    editorContext.lineWidth = Number($('#editorSize').value);
+    editorContext.stroke();
+    imageEditorState.lastPoint = point;
+  });
+
+  function finishEditorPointer() {
+    if (!imageEditorState?.dragging) return;
+    const wasDrawing = imageEditorState.tool === 'pen';
+    imageEditorState.dragging = false;
+    if (wasDrawing) saveEditorHistory();
+  }
+  editorCanvas.addEventListener('pointerup', finishEditorPointer);
+  editorCanvas.addEventListener('pointercancel', finishEditorPointer);
+  document.querySelectorAll('.editor-tool').forEach((button) => {
+    button.addEventListener('click', () => selectEditorTool(button.dataset.tool));
+  });
+  undoImageEdit.onclick = () => {
+    if (!imageEditorState || imageEditorState.history.length <= 1) return;
+    imageEditorState.history.pop();
+    const previous = imageEditorState.history[imageEditorState.history.length - 1];
+    editorCanvas.width = previous.width;
+    editorCanvas.height = previous.height;
+    editorContext.putImageData(previous.pixels, 0, 0);
+    imageEditorState.selection = null;
+    updateCropSelection();
+    undoImageEdit.disabled = imageEditorState.history.length <= 1;
+  };
+  $('#rotateImageEdit').onclick = () => {
+    if (!imageEditorState) return;
+    const rotated = document.createElement('canvas');
+    rotated.width = editorCanvas.height;
+    rotated.height = editorCanvas.width;
+    const context = rotated.getContext('2d');
+    context.translate(rotated.width, 0);
+    context.rotate(Math.PI / 2);
+    context.drawImage(editorCanvas, 0, 0);
+    editorCanvas.width = rotated.width;
+    editorCanvas.height = rotated.height;
+    editorContext.drawImage(rotated, 0, 0);
+    imageEditorState.selection = null;
+    updateCropSelection();
+    saveEditorHistory();
+  };
+  $('#applyImageCrop').onclick = applyEditorCrop;
+  $('#cancelImageEdit').onclick = closeImageEditor;
+  $('#sendEditedImage').onclick = sendEditedImage;
+
   // ---------- kirim ----------
   let sending = false;
 
@@ -660,7 +923,7 @@
   $('#imageInput').addEventListener('change', (e) => {
     const file = e.target.files[0];
     e.target.value = '';
-    if (file) sendImage(file);
+    if (file) openImageEditor(file);
   });
   imageViewerClose.onclick = closeImageViewer;
   imageViewerZoom.onclick = () => {
@@ -672,6 +935,10 @@
     if (e.target === imageViewer) closeImageViewer();
   };
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !imageEditor.classList.contains('hidden')) {
+      closeImageEditor();
+      return;
+    }
     if (e.key === 'Escape' && !imageViewer.classList.contains('hidden')) closeImageViewer();
   });
   textInput.addEventListener('input', () => { autosize(); updateCounter(); });
