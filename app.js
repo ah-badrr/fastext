@@ -1,10 +1,11 @@
 (() => {
-  const MAX_IMAGE_BYTES = 12 * 1024;
+  const MAX_IMAGE_BYTES = 40 * 1024;
   const MAX_IMAGE_PARTS = 32;
+  const MAX_MESSAGE_PARTS = 10000;
   const MAX_SOURCE_IMAGE_BYTES = 20 * 1024 * 1024;
   const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
   const OUTPUT_IMAGE_TYPE = 'image/webp';
-  const MAX_IMAGE_DIMENSION = 320;
+  const MAX_IMAGE_DIMENSION = 640;
 
   // Relay publik gratis berbasis pub/sub HTTP. Bisa diganti dengan server ntfy sendiri.
   const SERVER = 'https://ntfy.sh';
@@ -13,15 +14,18 @@
   // Batas bawah untuk penghitung karakter di UI. Batas ATAS sebenarnya tidak
   // tetap: sepanjang potongan masih bisa terkirim & tergabung, kirim terus.
   const SOFT_WARN_CHARS = 2000;
+  const EDIT_WINDOW_MS = 15 * 60 * 1000;
 
   const $ = (s) => document.querySelector(s);
   const home = $('#home'), room = $('#room');
   const nameInput = $('#nameInput'), codeInput = $('#codeInput');
   const messagesEl = $('#messages'), textInput = $('#textInput');
   const statusDot = $('#statusDot');
+  const imageViewer = $('#imageViewer'), imageViewerImage = $('#imageViewerImage');
+  const imageViewerClose = $('#closeImageViewer'), imageViewerZoom = $('#zoomImage');
 
   const enc = new TextEncoder(), dec = new TextDecoder();
-  let state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map() };
+  let state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map(), messages: new Map() };
 
   // ---------- pemotongan pesan panjang ----------
   // Batas ntfy ±4096 byte per request, dan ciphertext AES-GCM tidak bisa
@@ -116,7 +120,8 @@
       if (!context) throw new Error('image_compression_failed');
       const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(bitmap.width, bitmap.height));
 
-      for (let factor = scale; factor >= 0.1; factor *= 0.8) {
+      let factor = scale;
+      while (true) {
         canvas.width = Math.max(1, Math.round(bitmap.width * factor));
         canvas.height = Math.max(1, Math.round(bitmap.height * factor));
         context.clearRect(0, 0, canvas.width, canvas.height);
@@ -126,6 +131,8 @@
           if (blob?.type !== OUTPUT_IMAGE_TYPE) throw new Error('webp_not_supported');
           if (blob.size <= MAX_IMAGE_BYTES) return blob;
         }
+        if (factor <= 0.1) break;
+        factor = Math.max(0.1, factor * 0.8);
       }
       throw new Error('image_compression_failed');
     } finally {
@@ -133,13 +140,20 @@
     }
   }
 
-  async function sendImageChunks(data, from, image) {
-    let metaBytes = 512 + clientId.length + from.length + bytesOf(JSON.stringify(image));
+  async function sendPayloadWithRetry(text, from, metadata = {}) {
+    let metaBytes = 512 + clientId.length + from.length + bytesOf(JSON.stringify(metadata));
     for (let attempt = 0; ; attempt++) {
-      const parts = await buildParts(data, from, metaBytes, { image });
+      const id = crypto.randomUUID();
+      const extra = { ...metadata, id };
+      const parts = await buildParts(text, from, metaBytes, extra);
       try {
-        await sendMessageChunks(parts, from, crypto.randomUUID(), parts.length, { image });
-        return parts.length;
+        if (parts.length === 1 && !extra.image) {
+          const body = await encrypt({ text, from, cid: clientId, ...extra });
+          if (!(await postChunk(body))) throw new Error('over');
+        } else {
+          await sendMessageChunks(parts, from, crypto.randomUUID(), parts.length, extra);
+        }
+        return { id, partCount: parts.length };
       } catch (error) {
         if (error.message !== 'over' || attempt >= 3) throw error;
         metaBytes = Math.min(metaBytes * 2, 8192);
@@ -157,7 +171,9 @@
     const mid = p.mid;
     const part = Number(p.part);
     const total = Number(p.total);
-    if (!Number.isInteger(part) || !Number.isInteger(total) || total < 1 || part >= total) return;
+    if (!Number.isInteger(part) || !Number.isInteger(total) ||
+        total < 1 || total > MAX_MESSAGE_PARTS || part >= total) return;
+    if (p.type === 'edit' && typeof p.editOf !== 'string') return;
     if (p.image && (p.image.type !== OUTPUT_IMAGE_TYPE ||
         !Number.isInteger(p.image.size) || p.image.size < 1 ||
         p.image.size > MAX_IMAGE_BYTES || total > MAX_IMAGE_PARTS)) return;
@@ -175,12 +191,21 @@
       updatePendingLabel();
     };
     if (!buf) {
-      buf = { parts: new Array(total), count: 0, t: Date.now(), timer: null, image: p.image || null, from: p.from, cid: p.cid };
+      buf = {
+        parts: new Array(total), count: 0, t: Date.now(), timer: null,
+        image: p.image || null, id: p.id, type: p.type, editOf: p.editOf,
+        from: p.from, cid: p.cid
+      };
       state.pending.set(mid, buf);
       buf.timer = setTimeout(() => expire(buf), CHUNK_TTL);
-    } else if (total > buf.parts.length) {
-      // ternyata jumlah potongan lebih banyak dari perkiraan awal
-      buf.parts.length = total;
+    } else {
+      if (buf.id !== p.id || buf.type !== p.type || buf.editOf !== p.editOf ||
+          buf.from !== p.from || buf.cid !== p.cid ||
+          (buf.image && (buf.image.type !== p.image?.type || buf.image.size !== p.image?.size))) return;
+      if (total > buf.parts.length) {
+        // ternyata jumlah potongan lebih banyak dari perkiraan awal
+        buf.parts.length = total;
+      }
     }
     if (Date.now() - buf.t >= CHUNK_TTL) {
       // sudah lewat masa berlaku -> sebagian isi mungkin terbuang; jalankan
@@ -196,9 +221,11 @@
       clearTimeout(buf.timer);
       state.pending.delete(mid);
       if (buf.image) {
-        addMessage({ image: { ...buf.image, data: buf.parts.join('') }, from: buf.from, cid: buf.cid }, unixTime);
+        addMessage({ id: buf.id, image: { ...buf.image, data: buf.parts.join('') }, from: buf.from, cid: buf.cid }, unixTime);
+      } else if (buf.type === 'edit') {
+        applyEdit({ type: 'edit', editOf: buf.editOf, text: buf.parts.join(''), from: buf.from, cid: buf.cid });
       } else {
-        addMessage({ text: buf.parts.join(''), from: buf.from, cid: buf.cid }, unixTime);
+        addMessage({ id: buf.id, text: buf.parts.join(''), from: buf.from, cid: buf.cid }, unixTime);
       }
     }
     updatePendingLabel();
@@ -232,7 +259,13 @@
   }
 
   const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+  const b64 = (bytes) => {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  };
   const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
   function normalize(code) {
@@ -284,7 +317,7 @@
     leaveRoom(true);
 
     const { topic, key } = await deriveKeys(code);
-    state = { code, topic, key, es: null, seen: new Set(), pending: new Map() };
+    state = { code, topic, key, es: null, seen: new Set(), pending: new Map(), messages: new Map() };
 
     $('#roomCode').textContent = code;
     messagesEl.innerHTML = '<div class="empty">Belum ada pesan. Kirim yang pertama!</div>';
@@ -309,6 +342,8 @@
         const payload = await decrypt(m.message);
         if (typeof payload.mid === 'string' && Number.isInteger(payload.part)) {
           collectPart(payload, m.time); // bagian dari pesan panjang -> tunggu lengkap
+        } else if (payload.type === 'edit') {
+          applyEdit(payload);
         } else {
           addMessage(payload, m.time);
         }
@@ -318,7 +353,9 @@
 
   function leaveRoom(silent) {
     if (state.es) state.es.close();
-    state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map() };
+    closeImageViewer();
+    cleanupImageUrls();
+    state = { code: null, topic: null, key: null, es: null, seen: new Set(), pending: new Map(), messages: new Map() };
     if (!silent) {
       room.classList.add('hidden');
       home.classList.remove('hidden');
@@ -340,7 +377,23 @@
     });
   }
 
+  function renderMessageBody(record) {
+    const body = record.element.querySelector('.body');
+    body.replaceChildren();
+    if (record.payload.text) linkify(body, record.payload.text);
+    if (record.payload.image) {
+      const image = document.createElement('img');
+      image.className = 'attachment-image';
+      image.alt = 'Gambar WebP kecil';
+      image.loading = 'lazy';
+      image.onclick = () => openImageViewer(image.dataset.objectUrl, image.alt);
+      body.appendChild(image);
+      loadImage(image, record.payload.image, state.key);
+    }
+  }
+
   function addMessage(p, unixTime) {
+    if (p.id && state.messages.has(p.id)) return;
     const empty = messagesEl.querySelector('.empty');
     if (empty) empty.remove();
 
@@ -348,11 +401,20 @@
 
     const wrap = document.createElement('div');
     wrap.className = 'msg' + (p.cid === clientId ? ' mine' : '');
+    const record = { payload: p, element: wrap, unixTime, editing: false };
 
     const meta = document.createElement('div');
     meta.className = 'meta';
     const time = new Date(unixTime * 1000).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
     meta.append(document.createTextNode(`${p.from || 'Anonim'} · ${time}`));
+    if (p.id && p.cid === clientId && p.text && Date.now() - unixTime * 1000 <= EDIT_WINDOW_MS) {
+      const edit = document.createElement('button');
+      edit.className = 'copy edit-message';
+      edit.type = 'button';
+      edit.textContent = 'Edit';
+      edit.onclick = () => startEditing(record, edit);
+      meta.appendChild(edit);
+    }
     if (p.text) {
       const copy = document.createElement('button');
       copy.className = 'copy'; copy.type = 'button'; copy.textContent = 'Salin';
@@ -362,19 +424,117 @@
 
     const body = document.createElement('div');
     body.className = 'body';
-    if (p.text) linkify(body, p.text);
-    if (p.image) {
-      const image = document.createElement('img');
-      image.className = 'attachment-image';
-      image.alt = 'Gambar WebP kecil';
-      image.loading = 'lazy';
-      body.appendChild(image);
-      loadImage(image, p.image, state.key);
+    wrap.append(meta, body);
+    renderMessageBody(record);
+    messagesEl.appendChild(wrap);
+    if (p.id) state.messages.set(p.id, record);
+    if (nearBottom || p.cid === clientId) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function startEditing(record, editButton) {
+    if (record.editing) return;
+    if (Date.now() - record.unixTime * 1000 > EDIT_WINDOW_MS) {
+      editButton.remove();
+      toast('Batas edit 15 menit sudah lewat');
+      return;
     }
 
-    wrap.append(meta, body);
-    messagesEl.appendChild(wrap);
-    if (nearBottom || p.cid === clientId) messagesEl.scrollTop = messagesEl.scrollHeight;
+    record.editing = true;
+    const body = record.element.querySelector('.body');
+    const editor = document.createElement('textarea');
+    editor.className = 'message-editor';
+    editor.value = record.payload.text;
+    editor.rows = Math.min(8, Math.max(2, editor.value.split('\n').length));
+
+    const actions = document.createElement('div');
+    actions.className = 'edit-actions';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'primary';
+    save.textContent = 'Simpan';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Batal';
+    actions.append(save, cancel);
+    body.replaceChildren(editor, actions);
+    editor.focus();
+
+    cancel.onclick = () => {
+      record.editing = false;
+      renderMessageBody(record);
+    };
+    save.onclick = async () => {
+      const text = editor.value.trim();
+      if (!text) { toast('Pesan tidak boleh kosong'); return; }
+      if (text === record.payload.text) {
+        record.editing = false;
+        renderMessageBody(record);
+        return;
+      }
+      if (Date.now() - record.unixTime * 1000 > EDIT_WINDOW_MS) {
+        record.editing = false;
+        renderMessageBody(record);
+        editButton.remove();
+        toast('Batas edit 15 menit sudah lewat');
+        return;
+      }
+
+      save.disabled = true;
+      try {
+        await sendPayloadWithRetry(text, record.payload.from || 'Anonim', {
+          type: 'edit',
+          editOf: record.payload.id
+        });
+        applyEdit({ type: 'edit', editOf: record.payload.id, text, cid: clientId });
+      } catch (error) {
+        toast(error.message === 'over' ? 'Pesan edit terlalu besar untuk relay' : 'Gagal mengirim edit');
+        save.disabled = false;
+      }
+    };
+  }
+
+  function applyEdit(payload) {
+    if (typeof payload.editOf !== 'string' || typeof payload.text !== 'string') return;
+    const record = state.messages.get(payload.editOf);
+    if (!record || record.payload.cid !== payload.cid) return;
+
+    record.payload.text = payload.text;
+    record.editing = false;
+    renderMessageBody(record);
+    const meta = record.element.querySelector('.meta');
+    if (!meta.querySelector('.edited-label')) {
+      const label = document.createElement('span');
+      label.className = 'edited-label';
+      label.textContent = 'diedit';
+      meta.appendChild(label);
+    }
+  }
+
+  function openImageViewer(url, alt) {
+    if (!url) return;
+    imageViewerImage.src = url;
+    imageViewerImage.alt = alt;
+    imageViewerImage.classList.remove('zoomed');
+    imageViewerZoom.textContent = 'Perbesar';
+    imageViewer.classList.remove('hidden');
+    document.body.classList.add('viewer-open');
+    imageViewerClose.focus();
+  }
+
+  function closeImageViewer() {
+    imageViewer.classList.add('hidden');
+    imageViewerImage.removeAttribute('src');
+    imageViewerImage.classList.remove('zoomed');
+    imageViewerZoom.textContent = 'Perbesar';
+    document.body.classList.remove('viewer-open');
+  }
+
+  function cleanupImageUrls() {
+    for (const image of messagesEl.querySelectorAll('.attachment-image')) {
+      if (image.dataset.objectUrl) URL.revokeObjectURL(image.dataset.objectUrl);
+      image.removeAttribute('src');
+      delete image.dataset.objectUrl;
+    }
   }
 
   async function loadImage(image, payload, roomKey) {
@@ -396,7 +556,11 @@
       );
       if (clear.byteLength !== payload.size) throw new Error('invalid_attachment_size');
       const url = URL.createObjectURL(new Blob([clear], { type: payload.type }));
-      image.onload = image.onerror = () => URL.revokeObjectURL(url);
+      if (!image.isConnected || roomKey !== state.key) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      image.dataset.objectUrl = url;
       image.src = url;
     } catch (error) {
       image.alt = 'Gambar tidak dapat dibuka';
@@ -407,28 +571,8 @@
   // ---------- kirim ----------
   let sending = false;
 
-  // Jika server menolak payload (mis. karena estimasi metadata meleset),
-  // perkecil potongan lalu potong ulang & kirim dari awal dengan msgId baru —
-  // penerima membuang buffer lama dan menunggu versi baru yang utuh. Maks 3x.
   async function sendWithRetry(text, from) {
-    let metaBytes = 256 + clientId.length + from.length;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const parts = await buildParts(text, from, metaBytes);
-        if (parts.length === 1) {
-          // pesan pendek: kirim sekali saja tanpa metadata chunk (hemat kuota)
-          const body = await encrypt({ text, from, cid: clientId });
-          if (!(await postChunk(body))) throw new Error('over');
-        } else {
-          await sendMessageChunks(parts, from, crypto.randomUUID(), parts.length);
-        }
-        return parts.length;
-      } catch (e) {
-        if (e.message !== 'over' || attempt >= 3) throw e;
-        metaBytes = Math.min(metaBytes * 2, 8192);
-        await new Promise((r) => setTimeout(r, 400));
-      }
-    }
+    return sendPayloadWithRetry(text, from);
   }
 
   async function send() {
@@ -439,11 +583,11 @@
     $('#sendBtn').disabled = true;
     $('#attachBtn').disabled = true;
     try {
-      const n = await sendWithRetry(text, from);
+      const { partCount } = await sendWithRetry(text, from);
       textInput.value = '';
       autosize();
       updateCounter();
-      if (n > 1) toast(`Terkirim dalam ${n} potongan`);
+      if (partCount > 1) toast(`Terkirim dalam ${partCount} potongan`);
     } catch (e) {
       toast(e.message === 'over'
         ? 'Terlalu panjang untuk relay — coba kurangi teks atau perpendek nama.'
@@ -474,8 +618,8 @@
       bytes.set(iv);
       bytes.set(encrypted, iv.length);
       const image = { type: OUTPUT_IMAGE_TYPE, size: compressed.size };
-      const count = await sendImageChunks(b64(bytes), from, image);
-      toast(count > 1 ? `Gambar kecil terkirim (${count} potongan)` : 'Gambar kecil terkirim');
+      const { partCount } = await sendPayloadWithRetry(b64(bytes), from, { image });
+      toast(partCount > 1 ? `Gambar kecil terkirim (${partCount} potongan)` : 'Gambar kecil terkirim');
     } catch (error) {
       const message = {
         image_compression_failed: 'Gambar tidak bisa dikompres cukup kecil; coba gambar lain',
@@ -517,6 +661,18 @@
     const file = e.target.files[0];
     e.target.value = '';
     if (file) sendImage(file);
+  });
+  imageViewerClose.onclick = closeImageViewer;
+  imageViewerZoom.onclick = () => {
+    const zoomed = imageViewerImage.classList.toggle('zoomed');
+    imageViewerZoom.textContent = zoomed ? 'Kecilkan' : 'Perbesar';
+  };
+  imageViewerImage.onclick = imageViewerZoom.onclick;
+  imageViewer.onclick = (e) => {
+    if (e.target === imageViewer) closeImageViewer();
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !imageViewer.classList.contains('hidden')) closeImageViewer();
   });
   textInput.addEventListener('input', () => { autosize(); updateCounter(); });
   textInput.addEventListener('keydown', (e) => {

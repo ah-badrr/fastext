@@ -24,7 +24,7 @@
       <button type="submit">Masuk</button>
     </form>
 
-    <p class="hint">Pesan dienkripsi di browser (AES-GCM) dengan kode room sebagai kuncinya. Makin acak kodenya, makin aman. Pesan tersimpan sementara di server relay (±12 jam). Teks panjang otomatis dipecah menjadi beberapa potongan. Gambar dikompres menjadi WebP kecil (maks 12 KB) dan dikirim sebagai potongan, jadi tidak cocok untuk foto resolusi penuh.</p>
+    <p class="hint">Pesan dienkripsi di browser (AES-GCM) dengan kode room sebagai kuncinya. Makin acak kodenya, makin aman. Pesan tersimpan sementara di server relay (±12 jam). Pesan teks sendiri bisa diedit selama 15 menit. Teks panjang otomatis dipecah menjadi beberapa potongan. Gambar dikompres menjadi WebP (sisi terpanjang maks 640 px, ukuran maks 40 KB) dan dikirim sebagai potongan; ketuk gambar untuk melihat lebih besar.</p>
   </main>
 
   <!-- Halaman room -->
@@ -53,6 +53,11 @@
   </main>
 
   <div id="toast" class="toast"></div>
+  <div id="imageViewer" class="image-viewer hidden" role="dialog" aria-modal="true" aria-label="Pratinjau gambar">
+    <button id="closeImageViewer" class="image-viewer-close" type="button" aria-label="Tutup gambar">Tutup</button>
+    <button id="zoomImage" class="image-viewer-zoom" type="button">Perbesar</button>
+    <img id="imageViewerImage" alt="">
+  </div>
   <script src="app.js"></script>
 </body>
 </html>
