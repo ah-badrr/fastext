@@ -1,4 +1,11 @@
 (() => {
+  const MAX_IMAGE_BYTES = 12 * 1024;
+  const MAX_IMAGE_PARTS = 32;
+  const MAX_SOURCE_IMAGE_BYTES = 20 * 1024 * 1024;
+  const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+  const OUTPUT_IMAGE_TYPE = 'image/webp';
+  const MAX_IMAGE_DIMENSION = 320;
+
   // Relay publik gratis berbasis pub/sub HTTP. Bisa diganti dengan server ntfy sendiri.
   const SERVER = 'https://ntfy.sh';
   const MAX_BODY = 3800; // batas ntfy 4096 byte (payload base64 per potongan)
@@ -61,11 +68,12 @@
     throw new Error(res.status); // error jaringan/server lain -> bukan soal ukuran
   }
 
-  async function sendMessageChunks(parts, from, msgId, total) {
+  async function sendMessageChunks(parts, from, msgId, total, extra = {}) {
     for (let i = 0; i < parts.length; i++) {
       const body = await encrypt({
         text: parts[i], from, cid: clientId,
-        ...(total > 1 ? { mid: msgId, part: i, total } : {})
+        ...extra,
+        ...(total > 1 || extra.image ? { mid: msgId, part: i, total } : {})
       });
       if (body.length > MAX_BODY) throw new Error('chunk terlalu besar');
       const ok = await postChunk(body);
@@ -75,7 +83,7 @@
 
   // Hitung potongan dengan asumsi JSON pembungkus paling buruk (paling panjang),
   // lalu verifikasi payload asli tiap potongan — perkecil & ulangi jika kebesaran.
-  async function buildParts(text, from, metaBytes) {
+  async function buildParts(text, from, metaBytes, extra = {}) {
     if (metaBytes === undefined) metaBytes = 256 + clientId.length + from.length;
     for (;;) {
       const parts = splitText(text, metaBytes);
@@ -86,14 +94,56 @@
         for (const p of parts) {
           const body = await encrypt({
             text: p, from, cid: clientId,
-            ...(parts.length > 1 ? { mid: msgId, part: 999, total: worstTotal } : {})
+            ...extra,
+            ...(parts.length > 1 || extra.image ? { mid: msgId, part: 999, total: worstTotal } : {})
           });
           if (body.length > MAX_BODY) throw new Error('over');
         }
+
         return parts;
       } catch (_) {
         if (metaBytes <= 64) throw new Error('split gagal');
         metaBytes *= 2; // conservative: perkecil ukuran potongan
+      }
+    }
+  }
+
+  async function compressImage(file) {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('image_compression_failed');
+      const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(bitmap.width, bitmap.height));
+
+      for (let factor = scale; factor >= 0.1; factor *= 0.8) {
+        canvas.width = Math.max(1, Math.round(bitmap.width * factor));
+        canvas.height = Math.max(1, Math.round(bitmap.height * factor));
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        for (const quality of [0.8, 0.65, 0.5, 0.35, 0.25]) {
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, OUTPUT_IMAGE_TYPE, quality));
+          if (blob?.type !== OUTPUT_IMAGE_TYPE) throw new Error('webp_not_supported');
+          if (blob.size <= MAX_IMAGE_BYTES) return blob;
+        }
+      }
+      throw new Error('image_compression_failed');
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  async function sendImageChunks(data, from, image) {
+    let metaBytes = 512 + clientId.length + from.length + bytesOf(JSON.stringify(image));
+    for (let attempt = 0; ; attempt++) {
+      const parts = await buildParts(data, from, metaBytes, { image });
+      try {
+        await sendMessageChunks(parts, from, crypto.randomUUID(), parts.length, { image });
+        return parts.length;
+      } catch (error) {
+        if (error.message !== 'over' || attempt >= 3) throw error;
+        metaBytes = Math.min(metaBytes * 2, 8192);
+        await new Promise((resolve) => setTimeout(resolve, 400));
       }
     }
   }
@@ -108,15 +158,15 @@
     const part = Number(p.part);
     const total = Number(p.total);
     if (!Number.isInteger(part) || !Number.isInteger(total) || total < 1 || part >= total) return;
+    if (p.image && (p.image.type !== OUTPUT_IMAGE_TYPE ||
+        !Number.isInteger(p.image.size) || p.image.size < 1 ||
+        p.image.size > MAX_IMAGE_BYTES || total > MAX_IMAGE_PARTS)) return;
     let buf = state.pending.get(mid);
     const expire = (b) => {
-      // hapus semua buffer yang tercatat bersamaan dengan ini, lalu beri tahu
-      // kalau ternyata ada potongan yang hilang (pengirim akan mengirim ulang
-      // dengan msgId baru, jadi kita tidak menampilkan pesan cacat)
-      let stale = false;
+      // msgId membedakan pesan, jadi kedaluwarsakan buffer ini saja.
+      const stale = b.count < b.parts.length;
       for (const [k, v] of [...state.pending]) {
-        if (v === b || (v.t && Math.abs(v.t - b.t) < 100)) {
-          stale = stale || v.count < v.parts.length;
+        if (v === b) {
           clearTimeout(v.timer);
           state.pending.delete(k);
         }
@@ -125,7 +175,7 @@
       updatePendingLabel();
     };
     if (!buf) {
-      buf = { parts: new Array(total), count: 0, t: Date.now(), timer: null };
+      buf = { parts: new Array(total), count: 0, t: Date.now(), timer: null, image: p.image || null, from: p.from, cid: p.cid };
       state.pending.set(mid, buf);
       buf.timer = setTimeout(() => expire(buf), CHUNK_TTL);
     } else if (total > buf.parts.length) {
@@ -145,7 +195,11 @@
     if (buf.count === buf.parts.length) {
       clearTimeout(buf.timer);
       state.pending.delete(mid);
-      addMessage({ text: buf.parts.join(''), from: p.from, cid: p.cid }, unixTime);
+      if (buf.image) {
+        addMessage({ image: { ...buf.image, data: buf.parts.join('') }, from: buf.from, cid: buf.cid }, unixTime);
+      } else {
+        addMessage({ text: buf.parts.join(''), from: buf.from, cid: buf.cid }, unixTime);
+      }
     }
     updatePendingLabel();
   }
@@ -299,18 +353,55 @@
     meta.className = 'meta';
     const time = new Date(unixTime * 1000).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
     meta.append(document.createTextNode(`${p.from || 'Anonim'} · ${time}`));
-    const copy = document.createElement('button');
-    copy.className = 'copy'; copy.type = 'button'; copy.textContent = 'Salin';
-    copy.onclick = () => navigator.clipboard.writeText(p.text).then(() => toast('Tersalin'));
-    meta.appendChild(copy);
+    if (p.text) {
+      const copy = document.createElement('button');
+      copy.className = 'copy'; copy.type = 'button'; copy.textContent = 'Salin';
+      copy.onclick = () => navigator.clipboard.writeText(p.text).then(() => toast('Tersalin'));
+      meta.appendChild(copy);
+    }
 
     const body = document.createElement('div');
     body.className = 'body';
-    linkify(body, p.text);
+    if (p.text) linkify(body, p.text);
+    if (p.image) {
+      const image = document.createElement('img');
+      image.className = 'attachment-image';
+      image.alt = 'Gambar WebP kecil';
+      image.loading = 'lazy';
+      body.appendChild(image);
+      loadImage(image, p.image, state.key);
+    }
 
     wrap.append(meta, body);
     messagesEl.appendChild(wrap);
     if (nearBottom || p.cid === clientId) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  async function loadImage(image, payload, roomKey) {
+    try {
+      if (payload.type !== OUTPUT_IMAGE_TYPE ||
+          !Number.isInteger(payload.size) ||
+          payload.size < 1 ||
+          payload.size > MAX_IMAGE_BYTES) {
+        throw new Error('invalid_attachment_size');
+      }
+      const encrypted = unb64(payload.data);
+      if (encrypted.length < 29 || encrypted.length > MAX_IMAGE_BYTES + 28) {
+        throw new Error('invalid_attachment_size');
+      }
+      const clear = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: encrypted.slice(0, 12) },
+        roomKey,
+        encrypted.slice(12)
+      );
+      if (clear.byteLength !== payload.size) throw new Error('invalid_attachment_size');
+      const url = URL.createObjectURL(new Blob([clear], { type: payload.type }));
+      image.onload = image.onerror = () => URL.revokeObjectURL(url);
+      image.src = url;
+    } catch (error) {
+      image.alt = 'Gambar tidak dapat dibuka';
+      toast('Gagal membuka gambar');
+    }
   }
 
   // ---------- kirim ----------
@@ -346,6 +437,7 @@
     const from = nameInput.value.trim() || 'Anonim';
     sending = true;
     $('#sendBtn').disabled = true;
+    $('#attachBtn').disabled = true;
     try {
       const n = await sendWithRetry(text, from);
       textInput.value = '';
@@ -359,6 +451,42 @@
     } finally {
       sending = false;
       $('#sendBtn').disabled = false;
+      $('#attachBtn').disabled = false;
+    }
+  }
+
+  async function sendImage(file) {
+    if (!state.topic || sending) return;
+    if (!IMAGE_TYPES.has(file.type)) { toast('Format gambar harus JPG, PNG, WebP, atau GIF'); return; }
+    if (file.size < 1 || file.size > MAX_SOURCE_IMAGE_BYTES) { toast('Ukuran file sumber maksimal 20 MB'); return; }
+
+    const from = nameInput.value.trim() || 'Anonim';
+    sending = true;
+    $('#sendBtn').disabled = true;
+    $('#attachBtn').disabled = true;
+    try {
+      const compressed = await compressImage(file);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv }, state.key, await compressed.arrayBuffer()
+      ));
+      const bytes = new Uint8Array(iv.length + encrypted.length);
+      bytes.set(iv);
+      bytes.set(encrypted, iv.length);
+      const image = { type: OUTPUT_IMAGE_TYPE, size: compressed.size };
+      const count = await sendImageChunks(b64(bytes), from, image);
+      toast(count > 1 ? `Gambar kecil terkirim (${count} potongan)` : 'Gambar kecil terkirim');
+    } catch (error) {
+      const message = {
+        image_compression_failed: 'Gambar tidak bisa dikompres cukup kecil; coba gambar lain',
+        webp_not_supported: 'Browser ini tidak mendukung kompresi WebP',
+        over: 'Relay menolak pesan gambar'
+      }[error.message] || 'Gagal kirim gambar, cek koneksi';
+      toast(message);
+    } finally {
+      sending = false;
+      $('#sendBtn').disabled = false;
+      $('#attachBtn').disabled = false;
     }
   }
 
@@ -384,6 +512,12 @@
     navigator.clipboard.writeText(url).then(() => toast('Link room tersalin'));
   };
   $('#sendForm').onsubmit = (e) => { e.preventDefault(); send(); };
+  $('#attachBtn').onclick = () => $('#imageInput').click();
+  $('#imageInput').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (file) sendImage(file);
+  });
   textInput.addEventListener('input', () => { autosize(); updateCounter(); });
   textInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
