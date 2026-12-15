@@ -537,6 +537,25 @@
     document.body.classList.remove('viewer-open');
   }
 
+  async function editViewedImage() {
+    const url = imageViewerImage.src;
+    if (!url || imageViewer.classList.contains('hidden')) return;
+    const button = $('#editViewedImage');
+    button.disabled = true;
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error('image_source_unavailable');
+      const image = await response.blob();
+      if (!image.size) throw new Error('empty_image');
+      closeImageViewer();
+      await openImageEditor(image);
+    } catch (error) {
+      toast('Gambar tidak bisa dibuka untuk diedit');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function cleanupImageUrls() {
     for (const image of messagesEl.querySelectorAll('.attachment-image')) {
       if (image.dataset.objectUrl) URL.revokeObjectURL(image.dataset.objectUrl);
@@ -926,6 +945,7 @@
     if (file) openImageEditor(file);
   });
   imageViewerClose.onclick = closeImageViewer;
+  $('#editViewedImage').onclick = editViewedImage;
   imageViewerZoom.onclick = () => {
     const zoomed = imageViewerImage.classList.toggle('zoomed');
     imageViewerZoom.textContent = zoomed ? 'Kecilkan' : 'Perbesar';

@@ -12,7 +12,7 @@ TextRoom adalah ruang kirim pesan sementara tanpa akun dan tanpa backend yang pe
 - **Teks panjang** — pesan otomatis dipecah menjadi potongan dan dirangkai lagi di perangkat penerima.
 - **Edit pesan** — edit pesan teks milikmu sampai 15 menit setelah dikirim.
 - **Gambar kecil** — gambar dikompres ke WebP dan dikirim sebagai potongan lewat relay.
-- **Edit gambar** — coret dengan warna dan ukuran yang bisa diatur, tambahkan teks, potong area, putar, atau urungkan sebelum mengirim.
+- **Edit gambar** — coret dengan warna dan ukuran yang bisa diatur, tambahkan teks, potong area, putar, atau urungkan sebelum mengirim. Gambar yang sudah dikirim siapa pun juga bisa diedit dari pratinjau dan dikirim ulang sebagai pesan baru.
 - **Pratinjau gambar** — ketuk gambar untuk membuka tampilan besar dan gunakan tombol *Perbesar*.
 - **Tema otomatis** — mengikuti pengaturan terang/gelap perangkat.
 - **Privasi di browser** — pesan dan gambar dienkripsi sebelum dikirim.
@@ -22,7 +22,7 @@ TextRoom adalah ruang kirim pesan sementara tanpa akun dan tanpa backend yang pe
 1. Buka [TextRoom](https://ah-badrr.github.io/fastext/).
 2. Pilih **Buat room baru**, atau masukkan kode room yang sudah ada.
 3. Buka link room di perangkat lain atau bagikan kodenya kepada penerima.
-4. Ketik pesan lalu tekan **Kirim**. Untuk gambar, tekan **Gambar**, edit jika perlu, lalu tekan **Kirim** di editor.
+4. Ketik pesan lalu tekan **Kirim**. Untuk gambar, tekan **Gambar**, edit jika perlu, lalu tekan **Kirim** di editor. Untuk mengedit gambar yang ada di room, ketuk gambarnya, pilih **Edit**, lalu kirim hasil edit sebagai gambar baru.
 
 Teks di kolom pesan tidak ikut menjadi caption gambar; kirim teksnya secara terpisah.
 

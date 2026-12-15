@@ -163,9 +163,12 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   transition: transform .18s ease;
 }
 .image-viewer img.zoomed { transform: scale(2); cursor: zoom-out; }
-.image-viewer-close, .image-viewer-zoom { position: fixed; top: 12px; z-index: 1; color: #fff; background: #30343b; }
+.image-viewer-close, .image-viewer-zoom, .image-viewer-edit {
+  position: fixed; top: 12px; z-index: 1; color: #fff; background: #30343b;
+}
 .image-viewer-close { right: 12px; }
 .image-viewer-zoom { right: 86px; }
+.image-viewer-edit { right: 166px; }
 body.viewer-open { overflow: hidden; }
 body.editor-open { overflow: hidden; }
 
